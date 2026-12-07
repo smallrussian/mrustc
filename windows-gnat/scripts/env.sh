@@ -14,8 +14,13 @@ case "$ROOT_W" in *" "*)
     echo "error: kit path '$ROOT_W' contains a space; use a junction (see scripts/env.sh)" >&2
     return 1 2>/dev/null || exit 1;;
 esac
-# Optional per-machine settings (not tracked), e.g. LLVM_PREFIX=D:/llvm-20
-if [[ -f "$ROOT/local.env" ]]; then source "$ROOT/local.env"; fi
+# Optional per-machine settings (not tracked), e.g. LLVM_PREFIX=D:/llvm-20. A variable already
+# set in the environment wins over local.env.
+if [[ -f "$ROOT/local.env" ]]; then
+    _ENV_SAVED="$(declare -p GNAT_DIR MRUSTC_SRC LLVM_PREFIX CMAKE_PREFIX CMAKE_BOOT PYTHON CMAKE 2>/dev/null || true)"
+    source "$ROOT/local.env"
+    eval "$_ENV_SAVED"
+fi
 GNAT_W="${GNAT_DIR:-C:/GNATPRO/26.1}"
 GNAT="$(cygpath -u "$GNAT_W")"
 

@@ -24,11 +24,15 @@ echo "OK: $OUT/libpthread.a"
 # needed"; mrustc's C backend can't synthesise imports, and passes plain -l<name>.
 # GNAT's mingw-w64 has no such import libs, so build exactly these with GNAT's
 # own dlltool from .def files listing only the functions std imports.
+# dlltool names its temporary objects after the output path unless given a prefix; under a
+# deep checkout that exceeds MAX_PATH, so keep them short.
+DLLTOOL_TMP="$(mktemp -d)"
+trap 'rm -rf "$DLLTOOL_TMP"' EXIT
 mkimplib() {  # <dll name> <lib base name> <exports...>
     local dll="$1" base="$2"; shift 2
     local def="$OUT/$base.def"
     { echo "LIBRARY $dll"; echo "EXPORTS"; printf '    %s\n' "$@"; } > "$def"
-    "$GNAT/bin/dlltool.exe" -d "$def" -l "$OUT/lib$base.a" -m i386:x86-64
+    "$GNAT/bin/dlltool.exe" -d "$def" -l "$OUT/lib$base.a" -m i386:x86-64 --temp-prefix "$DLLTOOL_TMP/t"
     echo "OK: $OUT/lib$base.a ($*)"
 }
 mkimplib bcryptprimitives.dll bcryptprimitives ProcessPrng
@@ -59,7 +63,7 @@ for syms in "$DEFDIR"/*.syms; do
     dll="$(basename "$syms" .syms)"
     def="$DEFDIR/$dll.def"
     { echo "LIBRARY \"$dll\""; echo "EXPORTS"; sort -u "$syms" | sed 's/^/    /'; } > "$def"
-    "$GNAT/bin/dlltool.exe" -d "$def" -l "$OUT/lib$dll.a" -m i386:x86-64
+    "$GNAT/bin/dlltool.exe" -d "$def" -l "$OUT/lib$dll.a" -m i386:x86-64 --temp-prefix "$DLLTOOL_TMP/t"
     n=$((n+1))
 done
 echo "OK: $n raw-dylib import libraries (lib<x>.dll.a)"

@@ -11,7 +11,7 @@ source "$(dirname "$0")/env.sh"
 
 JOBS="${JOBS:-$(nproc)}"
 LLVM_SRC="$RUSTCSRC/src/llvm-project/llvm"
-BLD="$ROOT_W/build/llvm"
+BLD="${LLVM_BUILD_DIR:-$ROOT_W/build/llvm}"
 # llvm-config reports its *resolved* location (through the junction, back to the
 # path with a space), and rustc_llvm splits its flags on whitespace, so install
 # to a real space-free directory.

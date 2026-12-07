@@ -23,9 +23,9 @@ rustc    ──> x.py stage 1 ──> x.py stage 2 + rustdoc + cargo   (build/x/
 | GNAT Pro 26.1 + GNAT Pro C++ 26.1 | all C/C++ compiling and linking | default `C:\GNATPRO\26.1` (set `GNAT_DIR` otherwise). Its zlib (inside the AWS library) is used for mrustc |
 | Git for Windows | `bash`, `git`, `curl`, `tar`, `sha256sum` | all scripts are bash scripts; run them from Git Bash |
 | GNU make (any 4.x on `PATH`) | drives the CMake and LLVM builds | runs GNAT tools only |
-| CMake **3.13 or newer** (3.15 tested) | configures the CMake 4.2.0 build | LLVM 20 needs CMake ≥ 3.20, so the kit builds CMake 4.2.0 from source with GNAT first; set `CMAKE_BOOT` to your cmake.exe |
-| Python 3, 32- or 64-bit (3.14 tested) | LLVM's configure step and `x.py` | compiles nothing; set `PYTHON` to pick an interpreter |
-| Disk | | roughly 60 GB free for sources and build trees |
+| CMake **3.13 or newer** (3.15.7 tested) | configures the CMake 4.2.0 build | LLVM 20 needs CMake ≥ 3.20, so the kit builds CMake 4.2.0 from source with GNAT first; set `CMAKE_BOOT` to your cmake.exe |
+| Python 3, 32- or 64-bit (3.14.2 32-bit and 3.14.7 64-bit tested) | LLVM's configure step and `x.py` | compiles nothing; set `PYTHON` to pick an interpreter |
+| Disk | | about 30 GB for sources and build trees (this machine: 21 GB under `build/` after all steps and retries) |
 
 Two source tarballs are needed (both are checked against SHA-256 values in
 [scripts/fetch-sources.sh](scripts/fetch-sources.sh); origins in [SOURCES.md](SOURCES.md)):
@@ -103,7 +103,8 @@ RUSTC=$S2/bin/rustc.exe RUSTDOC=$S2/bin/rustdoc.exe \
 
 ## Settings
 
-Set in the environment or in `windows-gnat/local.env` (sourced by every script, not tracked):
+Set in the environment or in `windows-gnat/local.env` (plain `NAME=value` lines, sourced by
+every script, not tracked; a variable set in the environment wins over `local.env`):
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -113,6 +114,7 @@ Set in the environment or in `windows-gnat/local.env` (sourced by every script, 
 | `LLVM_PREFIX` | `build/llvm-install` | LLVM install dir. Must be a real space-free directory, not reached through a junction (`llvm-config` reports its resolved path) |
 | `CMAKE_PREFIX` | `build/cmake-install` | install dir of the CMake built in step 7 |
 | `CMAKE` | `$CMAKE_PREFIX/bin/cmake.exe` | CMake used for LLVM (any ≥ 3.20 works) |
+| `LLVM_BUILD_DIR` | `build/llvm` | LLVM build tree |
 | `PARLEVEL`, `JOBS` | per script | parallel jobs for minicargo / make / x.py |
 
 ## Notes and known issues
