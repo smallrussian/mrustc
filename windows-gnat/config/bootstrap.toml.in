@@ -1,0 +1,52 @@
+# x.py configuration: build rustc 1.90.0 with rustc 1.90.0.
+# The stage-0 compiler is the mrustc-built toolchain in build/stage1 (scripts/stage1-cargo-verify.sh).
+# C/C++ compiling and linking: GNAT Pro 26.1 only. LLVM: the GNAT-built LLVM 20.1.8 (scripts/build-llvm.sh).
+# Template: scripts/build-x.sh substitutes @ROOT_W@, @GNAT_W@, @LLVM_CONFIG@ (see scripts/env.sh)
+# and writes build/bootstrap.toml, then runs `x.py --config build/bootstrap.toml`.
+change-id = "ignore"
+
+[llvm]
+download-ci-llvm = false
+# rustc_driver.dll links libstdc++ statically, so the result needs no GNAT DLL at run time
+static-libstdcpp = true
+
+[build]
+build = "x86_64-pc-windows-gnu"
+host = ["x86_64-pc-windows-gnu"]
+target = ["x86_64-pc-windows-gnu"]
+rustc = "@ROOT_W@/build/stage1/bin/rustc.exe"
+cargo = "@ROOT_W@/build/stage1/bin/cargo.exe"
+build-dir = "@ROOT_W@/build/x"
+# stage-0 is 1.90.0 itself: bootstrap auto-detects this ("local rebuild"); stated for clarity
+local-rebuild = true
+vendor = true
+locked-deps = true
+docs = false
+compiler-docs = false
+extended = false
+submodules = false
+optimized-compiler-builtins = false
+profiler = false
+sanitizers = false
+verbose = 0
+description = "bootstrapped from mrustc + GNAT Pro 26.1"
+
+[rust]
+channel = "stable"
+codegen-backends = ["llvm"]
+deny-warnings = false
+lld = false
+llvm-tools = false
+llvm-bitcode-linker = false
+download-rustc = false
+debuginfo-level = 0
+backtrace-on-ice = true
+codegen-tests = false   # needs LLVM FileCheck (test suite only)
+
+[target.x86_64-pc-windows-gnu]
+cc = "@GNAT_W@/bin/gcc.exe"
+cxx = "@GNAT_W@/bin/g++.exe"
+ar = "@GNAT_W@/bin/ar.exe"
+ranlib = "@GNAT_W@/bin/ranlib.exe"
+linker = "@GNAT_W@/bin/gcc.exe"
+llvm-config = "@LLVM_CONFIG@"

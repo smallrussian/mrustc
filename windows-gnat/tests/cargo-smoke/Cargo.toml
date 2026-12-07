@@ -1,0 +1,10 @@
+[package]
+name = "cargo-smoke"
+version = "0.1.0"
+edition = "2021"
+build = "build.rs"
+
+[dependencies]
+util = { path = "util" }
+
+[workspace]

@@ -1,5 +1,12 @@
 # Mutabah's Rust Compiler
 
+> **This fork:** bootstraps Rust 1.90.0 (rustc, std, cargo, rustdoc) on **Windows**
+> (`x86_64-pc-windows-gnu`) using only the **GNAT Pro 26.1** GCC toolchain to compile and link,
+> from mrustc through rustc's own `x.py` stage 2.
+> Instructions: [windows-gnat/README.md](windows-gnat/README.md).
+> mrustc changes: the commit on top of upstream `a183c7b` (listed in
+> [windows-gnat/SOURCES.md](windows-gnat/SOURCES.md)).
+
 _In-progress_ alternative rust compiler. Capable of building a fully-working copy of rustc, but not suitable for everyday use (due to terrible error messages).
 
 [![Build Status: windows](https://ci.appveyor.com/api/projects/status/96y4ui20pl8xjm2h/branch/master?svg=true)](https://ci.appveyor.com/project/thepowersgang/mrustc/branch/master)

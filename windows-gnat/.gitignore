@@ -1,0 +1,5 @@
+/sources/
+/build/
+.temp.txt
+*.log
+/local.env

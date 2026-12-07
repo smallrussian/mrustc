@@ -1,0 +1,583 @@
+diff --git a/src/hir/from_ast.cpp b/src/hir/from_ast.cpp
+index b5700be7..cad09b5c 100644
+--- a/src/hir/from_ast.cpp
++++ b/src/hir/from_ast.cpp
+@@ -2654,7 +2654,9 @@ public:
+         auto crate_file = (p == ::std::string::npos ? ext_crate.second.m_filename : ext_crate.second.m_filename.substr(p+1));
+         rv.m_ext_crates.insert( ::std::make_pair( ext_crate.first, ::HIR::ExternCrate { mv$(ext_crate.second.m_hir), crate_file, ext_crate.second.m_filename } ) );
+     }
+-    path_Sized = rv.get_lang_item_path(sp, "sized");
++    // Optional: a `#![no_core]` crate without its own `sized` lang item (e.g. 1.90's `library/windows_targets`)
++    // cannot name `Sized`, so an empty path never matches anything.
++    path_Sized = rv.get_lang_item_path_opt("sized");
+     path_PointeeSized = rv.get_lang_item_path_opt("pointee_sized");
+     path_MetadataSized = rv.get_lang_item_path_opt("metadata_sized");
+ 
+diff --git a/src/hir_conv/constant_evaluation.cpp b/src/hir_conv/constant_evaluation.cpp
+index f52d0204..37ce5a7d 100644
+--- a/src/hir_conv/constant_evaluation.cpp
++++ b/src/hir_conv/constant_evaluation.cpp
+@@ -2943,6 +2943,34 @@ namespace HIR {
+                     MIR_ASSERT(state, !ty.data().is_Borrow(), "`assert_zero_valid`: Borrow cannot be zero");
+                     // TODO: Other cases?
+                 }
++                // `size_of_val`/`align_of_val` (needed by e.g. 1.90 std's windows `UnicodeStrRef::new`, a const fn)
++                // Handles sized types, `[T]` (length from the fat pointer metadata) and `str`.
++                else if( te->name == "size_of_val" || te->name == "align_of_val" || te->name == "min_align_of_val" ) {
++                    auto ty = local_state.monomorph_expand(te->params.m_types.at(0));
++                    bool want_size = (te->name == "size_of_val");
++                    const unsigned ptr_bytes = Target_GetPointerBits() / 8;
++                    auto read_meta = [&]()->uint64_t {
++                        MIR_ASSERT(state, e.args.at(0).is_LValue(), "`" << te->name << "` on unsized type requires an lvalue argument, got " << e.args.at(0));
++                        return local_state.get_lval(e.args.at(0).as_LValue()).slice(ptr_bytes).read_usize(state);
++                        };
++                    size_t  rv;
++                    if( const auto* se = ty.data().opt_Slice() ) {
++                        size_t elem_size, elem_align;
++                        if( !Target_GetSizeOf(state.sp, resolve, se->inner, elem_size) || !Target_GetAlignOf(state.sp, resolve, se->inner, elem_align) )
++                            throw Defer();
++                        rv = want_size ? static_cast<size_t>(read_meta() * elem_size) : elem_align;
++                    }
++                    else if( ty.data().is_Primitive() && ty.data().as_Primitive() == ::HIR::CoreType::Str ) {
++                        rv = want_size ? static_cast<size_t>(read_meta()) : 1;
++                    }
++                    else if( want_size ? Target_GetSizeOf(state.sp, resolve, ty, rv) : Target_GetAlignOf(state.sp, resolve, ty, rv) ) {
++                        // Sized type
++                    }
++                    else {
++                        MIR_TODO(state, "Call intrinsic \"" << te->name << "\" on " << ty << " - " << terminator);
++                    }
++                    dst.write_uint(state, Target_GetPointerBits(), U128(rv));
++                }
+                 else if( te->name == "is_val_statically_known" ) {
+                     dst.write_uint(state, 8, e.args.at(0).is_Constant() || e.args.at(0).is_Borrow());
+                 }
+diff --git a/src/hir_expand/static_borrow_constants.cpp b/src/hir_expand/static_borrow_constants.cpp
+index 7961638d..734abf6e 100644
+--- a/src/hir_expand/static_borrow_constants.cpp
++++ b/src/hir_expand/static_borrow_constants.cpp
+@@ -1103,19 +1103,6 @@ namespace static_borrow_constants {
+         void visit_crate(::HIR::Crate& crate) override {
+             ::HIR::Visitor::visit_crate(crate);
+ 
+-            // Once the crate is complete, add the newly created statics to the module tree
+-            for(auto& mod_list : m_new_statics)
+-            {
+-                auto& mod = *const_cast<HIR::Module*>(mod_list.first);
+-                m_current_module = &mod;
+-
+-                HIR::SimplePath mod_path;
+-                if( !mod_list.second.empty() )
+-                {
+-                    mod_path = mod_list.second[0].path;
+-                    mod_path.pop_component();
+-                }
+-
+                 struct Nvs: ::HIR::Evaluator::Newval {
+ 
+                     ::HIR::SimplePath   m_current_module_path;
+@@ -1148,53 +1135,92 @@ namespace static_borrow_constants {
+                             }) );
+                         return path;
+                     }
+-                } nvs { mod_path, mod, mod_list.second.size() };
++                } ;
++            struct PendingEval {
++                ::HIR::SimplePath   path;
++                std::shared_ptr<Nvs>    nvs;
++                HIR::Static*    stat = nullptr;
++                HIR::Constant*  cnst = nullptr;
++            };
++            std::vector<PendingEval>    pending;
+ 
+-                for(auto& new_static_pair : mod_list.second)
++            // Once the crate is complete, add the newly created statics to the module tree
++            for(auto& mod_list : m_new_statics)
++            {
++                auto& mod = *const_cast<HIR::Module*>(mod_list.first);
++                m_current_module = &mod;
++
++                HIR::SimplePath mod_path;
++                if( !mod_list.second.empty() )
+                 {
+-                    Span    sp;
+-                    auto& new_static = new_static_pair.data;
++                    mod_path = mod_list.second[0].path;
++                    mod_path.pop_component();
++                }
+ 
+-                    TRACE_FUNCTION_F("New static " << new_static_pair.path << new_static.m_params.fmt_args());
+ 
+-                    if( !new_static.m_params.is_generic() )
+-                    {
+-                        new_static.m_value.m_state->stage = ::HIR::ExprState::Stage::Sbc;
+-                        try {
+-                            new_static.m_value_res = ::HIR::Evaluator(sp, m_crate, nvs).evaluate_constant( new_static_pair.path, new_static.m_value, new_static.m_type.clone());
+-                            new_static.m_value_generated = true;
+-                        }
+-                        catch(const ::HIR::Defer&) {
+-                            // A dependency is not fully resolved yet; leave the
+-                            // extracted static value as not-generated and let the
+-                            // subsequent passes pick it up rather than aborting.
+-                            DEBUG("Deferred static borrow eval: " << new_static_pair.path);
+-                        }
++                // Phase 1 (per module): insert every new item first, so that evaluation order (which follows
++                // `m_new_statics`' pointer-keyed map) cannot make one promoted static reference another that
++                // hasn't been added to the module tree yet ("Could not find value name ...::const#N").
++                auto nvs = std::make_shared<Nvs>(mod_path, mod, mod_list.second.size());
++                for(auto& new_static_pair : mod_list.second)
++                {
++                    auto& new_static = new_static_pair.data;
++                    bool is_generic = new_static.m_params.is_generic();
++                    PendingEval pe;
++                    pe.path = new_static_pair.path;
++                    pe.nvs = nvs;
++                    HIR::ValueItem new_ent;
++                    if( new_static_pair.is_const ) {
++                        auto c = box$(HIR::Constant { std::move(new_static.m_params), std::move(new_static.m_type), std::move(new_static.m_value) });
++                        c->m_value_state = is_generic ? HIR::Constant::ValueState::Generic : HIR::Constant::ValueState::Unknown;
++                        pe.cnst = &*c;
++                        new_ent = HIR::ValueItem(std::move(c));
+                     }
+-
+-                    struct H {
+-                        static HIR::Constant to_const(HIR::Static& s) {
+-                            HIR::Constant rv { std::move(s.m_params), std::move(s.m_type), std::move(s.m_value) };
+-                            if( s.m_value_generated ) {
+-                                rv.m_value_state = HIR::Constant::ValueState::Known;
+-                                rv.m_value_res = std::move(s.m_value_res);
+-                            }
+-                            else {
+-                                rv.m_value_state = HIR::Constant::ValueState::Generic;
+-                            }
+-                            return rv;
+-                        }
+-                    };
+-                    auto new_ent = new_static_pair.is_const
+-                        ? HIR::ValueItem(box$(H::to_const(new_static)))
+-                        : HIR::ValueItem(box$(new_static_pair.data))
+-                        ;
++                    else {
++                        auto s = box$(std::move(new_static));
++                        pe.stat = &*s;
++                        new_ent = HIR::ValueItem(std::move(s));
++                    }
++                    if( !is_generic )
++                        pending.push_back(std::move(pe));
+                     mod.m_value_items.insert(std::make_pair( mv$(new_static_pair.path.components().back()), HIR::VisEnt<HIR::ValueItem> {
+                         HIR::Publicity::new_none(), // Should really be private, but we're well after checking
+                         std::move(new_ent)
+                         }) );
+                 }
+             }
++
++            // Phase 2: evaluate the (non-generic) new items, now that all of them are visible.
++            for(auto& pe : pending)
++            {
++                Span    sp;
++                TRACE_FUNCTION_F("New static " << pe.path);
++                if( pe.cnst ) {
++                    if( pe.cnst->m_value_state != HIR::Constant::ValueState::Unknown )
++                        continue;   // Already evaluated on demand
++                    pe.cnst->m_value.m_state->stage = ::HIR::ExprState::Stage::Sbc;
++                    try {
++                        pe.cnst->m_value_res = ::HIR::Evaluator(sp, m_crate, *pe.nvs).evaluate_constant( pe.path, pe.cnst->m_value, pe.cnst->m_type.clone());
++                        pe.cnst->m_value_state = HIR::Constant::ValueState::Known;
++                    }
++                    catch(const ::HIR::Defer&) {
++                        DEBUG("Deferred static borrow eval: " << pe.path);
++                        pe.cnst->m_value_state = HIR::Constant::ValueState::Generic;
++                    }
++                }
++                else {
++                    pe.stat->m_value.m_state->stage = ::HIR::ExprState::Stage::Sbc;
++                    try {
++                        pe.stat->m_value_res = ::HIR::Evaluator(sp, m_crate, *pe.nvs).evaluate_constant( pe.path, pe.stat->m_value, pe.stat->m_type.clone());
++                        pe.stat->m_value_generated = true;
++                    }
++                    catch(const ::HIR::Defer&) {
++                        // A dependency is not fully resolved yet; leave the extracted static value as
++                        // not-generated and let the subsequent passes pick it up rather than aborting.
++                        DEBUG("Deferred static borrow eval: " << pe.path);
++                    }
++                }
++            }
+         }
+ 
+         void visit_module(::HIR::ItemPath p, ::HIR::Module& mod) override {
+diff --git a/src/hir_typeck/expr_cs.cpp b/src/hir_typeck/expr_cs.cpp
+index 30e9c0c3..7a3f99c7 100644
+--- a/src/hir_typeck/expr_cs.cpp
++++ b/src/hir_typeck/expr_cs.cpp
+@@ -320,7 +320,8 @@ namespace {
+                     case ::HIR::InferClass::Float:
+                         ERROR(sp, E0000, "Invalid cast to pointer from floating point literal");
+                     case ::HIR::InferClass::Integer:
+-                        this->context.equate_types(sp, src_ty, ::HIR::TypeRef(::HIR::CoreType::Usize));
++                        // Leave the literal to integer defaulting (`i32`), as rustc does: forcing `usize`
++                        // rejects `-1 as *mut T` (REF: `rustc-1.90.0-src/vendor/windows-0.61.3`, `HANDLE::is_invalid`)
+                         this->m_completed = true;
+                         break;
+                     case ::HIR::InferClass::None:
+diff --git a/src/macro_rules/eval.cpp b/src/macro_rules/eval.cpp
+index 60a59843..e7518304 100644
+--- a/src/macro_rules/eval.cpp
++++ b/src/macro_rules/eval.cpp
+@@ -600,11 +600,12 @@ InterpolatedFragment Macro_HandlePatternCap(TokenStream& lex, MacroPatEnt::Type
+         case TOK_FLOAT:
+         case TOK_STRING:
+         case TOK_BYTESTRING:
++        case TOK_CSTRING:
+         case TOK_RWORD_TRUE:
+         case TOK_RWORD_FALSE:
+             break;
+         default:
+-            throw ParseError::Unexpected(lex, tok, {TOK_INTEGER, TOK_FLOAT, TOK_STRING, TOK_BYTESTRING, TOK_RWORD_TRUE, TOK_RWORD_FALSE});
++            throw ParseError::Unexpected(lex, tok, {TOK_INTEGER, TOK_FLOAT, TOK_STRING, TOK_BYTESTRING, TOK_CSTRING, TOK_RWORD_TRUE, TOK_RWORD_FALSE});
+         }
+         return InterpolatedFragment( TokenTree(lex.get_edition(), lex.get_hygiene(), tok) );
+     }
+@@ -1134,6 +1135,7 @@ namespace
+                     continue;
+                 return true;
+             case TOK_BYTESTRING:
++            case TOK_CSTRING:
+             case TOK_STRING:
+             case TOK_INTEGER:
+             case TOK_FLOAT:
+@@ -1297,6 +1299,7 @@ namespace
+             case TOK_FLOAT:
+             case TOK_STRING:
+             case TOK_BYTESTRING:
++            case TOK_CSTRING:
+             case TOK_RWORD_TRUE:
+             case TOK_RWORD_FALSE:
+                 lex.consume();
+@@ -2001,6 +2004,7 @@ namespace
+             case TOK_FLOAT:
+             case TOK_STRING:
+             case TOK_BYTESTRING:
++            case TOK_CSTRING:
+             case TOK_RWORD_TRUE:
+             case TOK_RWORD_FALSE:
+                 lex.consume();
+diff --git a/src/macro_rules/mod.cpp b/src/macro_rules/mod.cpp
+index e5372c7d..68e72133 100644
+--- a/src/macro_rules/mod.cpp
++++ b/src/macro_rules/mod.cpp
+@@ -108,6 +108,7 @@ bool is_token_expr(eTokenType tt) {
+     case TOK_FLOAT:
+     case TOK_STRING:
+     case TOK_BYTESTRING:
++    case TOK_CSTRING:
+     case TOK_RWORD_TRUE:
+     case TOK_RWORD_FALSE:
+ 
+diff --git a/src/mir/cleanup.cpp b/src/mir/cleanup.cpp
+index b1684ae8..1bf68aa9 100644
+--- a/src/mir/cleanup.cpp
++++ b/src/mir/cleanup.cpp
+@@ -424,10 +424,24 @@ namespace {
+         if(lit.get_reloc())
+         {
+             // Share logic with `Borrow` below, but wrap returned value in a cast op
+-            auto ty_borrow = ::HIR::TypeRef::new_borrow(te.type, te.inner.clone());
++            // - Always go via a shared borrow: an `ItemAddr` is typed as `&T` (even for `*mut T` pointing into an
++            //   immutable static, e.g. `slice.as_ptr().cast_mut()` in a const - 1.90 std windows `unicode_str!`),
++            //   then `&T` -> `*const T` (-> `*mut T`).
++            // NOTE: Read everything needed from `te`/`ty` before calling `in_temporary` - creating a temporary can
++            // reallocate the function's locals, which may own the type that `ty` refers to.
++            const bool is_shared = (te.type == ::HIR::BorrowType::Shared);
++            auto ty_borrow = ::HIR::TypeRef::new_borrow(::HIR::BorrowType::Shared, te.inner.clone());
++            auto ty_cptr = ::HIR::TypeRef::new_pointer(::HIR::BorrowType::Shared, te.inner.clone());
++            auto ty_out = ty.clone();
+             auto rval = MIR_Cleanup_LiteralToRValue(state, mutator, lit, ty_borrow.clone(), params, mv$(path));
+             auto lval = mutator.in_temporary( mv$(ty_borrow), mv$(rval) );
+-            return ::MIR::RValue::make_Cast({ mv$(lval), mv$(ty) });
++            if( is_shared ) {
++                return ::MIR::RValue::make_Cast({ mv$(lval), mv$(ty_out) });
++            }
++            // (separate statements: argument evaluation order is unspecified, so don't clone and move in one call)
++            auto cast_rval = ::MIR::RValue::make_Cast({ mv$(lval), ty_cptr.clone() });
++            auto cptr = mutator.in_temporary( mv$(ty_cptr), mv$(cast_rval) );
++            return ::MIR::RValue::make_Cast({ mv$(cptr), mv$(ty_out) });
+         }
+         else
+         {
+diff --git a/src/parse/root.cpp b/src/parse/root.cpp
+index 168bfde2..56ee40e1 100644
+--- a/src/parse/root.cpp
++++ b/src/parse/root.cpp
+@@ -2368,7 +2368,27 @@ namespace {
+ 
+         ::helpers::path sub_path;
+         bool    sub_file_controls_dir = true;
+-        if( mod_fileinfo.path == "-" ) {
++        // `mod foo;` inside a file pulled in with `include!` (i.e. the token's file is not this module's
++        // file): rustc resolves it relative to the *included* file's directory, which owns it.
++        // REF: `rustc-1.90.0-src/vendor/windows-sys-0.52.0/src/lib.rs` - `include!("Windows/mod.rs")`
++        bool    in_included_file = false;
++        if( path_attr.size() == 0 && !mod_fileinfo.in_mod_block && mod_fileinfo.path != "-" && mod_fileinfo.path.size() > 0 )
++        {
++            auto norm = [](std::string s) { for(auto& c : s) if(c == '\\') c = '/'; return s; };
++            auto tok_file = norm(lex.point_span().get_top_file_span().filename.c_str());
++            if( tok_file != "" && tok_file != norm(mod_fileinfo.path) && tok_file.back() != '/' ) {
++                std::ifstream   test(tok_file);
++                if( test.is_open() ) {
++                    DEBUG("Mod '" << name << "' declared in included file " << tok_file);
++                    in_included_file = true;
++                    sub_path = dirname(tok_file) / name.c_str();
++                }
++            }
++        }
++        if( in_included_file ) {
++            // Handled above
++        }
++        else if( mod_fileinfo.path == "-" ) {
+             if( path_attr.size() ) {
+                 ERROR(lex.point_span(), E0000, "Cannot load module from file when reading stdin");
+             }
+@@ -2426,7 +2446,7 @@ namespace {
+                 item_data = ::AST::Item( );
+                 break ;
+             }
+-            else if( path_attr.size() == 0 && ! mod_fileinfo.controls_dir )
++            else if( path_attr.size() == 0 && ! mod_fileinfo.controls_dir && !in_included_file )
+             {
+                 ASSERT_BUG(lex.point_span(), mod_path.nodes.size() >= 1, "Crate root should control its directory?");
+                 // Look for `curdir/curmod/submod.rs` or `curdir/curmod/submod/mod.rs`
+diff --git a/src/resolve/common.cpp b/src/resolve/common.cpp
+index cbc0956c..9b62de29 100644
+--- a/src/resolve/common.cpp
++++ b/src/resolve/common.cpp
+@@ -186,8 +186,9 @@ namespace {
+                     i += 1;
+                 } while( i < base_nodes.size() && base_nodes[base_nodes.size() - i].name().c_str()[0] == '#' );
+ 
+-                // If not found, and 2018 - look for a crate
+-                if( crate.m_edition >= AST::Edition::Rust2018 )
++                // If not found - look for a crate in the extern prelude.
++                // (Applies to 2015 too for non-`use` paths, e.g. `windows_targets::link!` in libloading;
++                //  2015 `use` paths are absolute so never reach here)
+                 {
+                     DEBUG("Trying implicit externs for " << name);
+                     DEBUG(FmtLambda([&](std::ostream& os) { for(const auto& v : AST::g_implicit_crates) os << " " << v.first;}));
+diff --git a/src/trans/codegen_c.cpp b/src/trans/codegen_c.cpp
+index 9ca695ca..9d59ed9f 100644
+--- a/src/trans/codegen_c.cpp
++++ b/src/trans/codegen_c.cpp
+@@ -1538,7 +1538,17 @@ namespace {
+             {
+                 i ++;
+                 auto& out_ss = (use_arg_file && i >= arg_file_start ? static_cast<::std::ostream&>(command_file_stream) : cmd_ss);
+-                if(strcmp(arg, "&") == 0 && is_windows) {
++                if( use_arg_file && i >= arg_file_start && m_compiler == Compiler::Gcc ) {
++                    // GCC response files (libiberty `buildargv`) treat `\` as an escape character on every host,
++                    // so Windows paths must have their backslashes (and quotes/whitespace) escaped.
++                    for(const char* c = arg; *c; c ++) {
++                        if( *c == '\\' || *c == '"' || *c == '\'' || isspace(static_cast<unsigned char>(*c)) )
++                            out_ss << '\\';
++                        out_ss << *c;
++                    }
++                    out_ss << " ";
++                }
++                else if(strcmp(arg, "&") == 0 && is_windows) {
+                     out_ss << "&";
+                 }
+                 else {
+@@ -1682,6 +1692,11 @@ namespace {
+             switch(m_compiler)
+             {
+             case Compiler::Gcc:
++                if( Target_GetCurSpec().m_os_name == "windows" ) {
++                    // PE/COFF (mingw): GNU ld never resolves a reference from another object to a weak definition; use COMDAT-any.
++                    m_of << "__attribute__((selectany)) tTYPEID __typeid_" << Trans_Mangle(ty) << " = {};\n";
++                }
++                else
+                 m_of << "tTYPEID __typeid_" << Trans_Mangle(ty) << " __attribute__((weak));\n";
+                 break;
+             case Compiler::Msvc:
+@@ -2582,7 +2597,14 @@ namespace {
+                 switch(m_compiler)
+                 {
+                 case Compiler::Gcc:
+-                    m_of << "__attribute__((weak)) ";
++                    if( Target_GetCurSpec().m_os_name == "windows" ) {
++                        // PE/COFF (mingw): GNU ld never resolves a reference from another object to a weak
++                        // definition; use COMDAT-any instead (like MSVC's `__declspec(selectany)`).
++                        m_of << "__attribute__((selectany)) ";
++                    }
++                    else {
++                        m_of << "__attribute__((weak)) ";
++                    }
+                     break;
+                 case Compiler::Msvc:
+                     m_of << "__declspec(selectany) ";
+@@ -3013,7 +3035,12 @@ namespace {
+                 switch(m_compiler)
+                 {
+                 case Compiler::Gcc:
+-                    m_of << "__attribute__((weak)) ";
++                    // PE/COFF (mingw): GNU ld never resolves a reference from another object to a weak
++                    // definition (and a weak reference resolves to NULL), so emit these as ordinary strong
++                    // symbols. Rust links each `rustc_std_internal_symbol` exactly once.
++                    if( Target_GetCurSpec().m_os_name != "windows" ) {
++                        m_of << "__attribute__((weak)) ";
++                    }
+                     break;
+                 case Compiler::Msvc:
+                     // handled above
+diff --git a/src/trans/target.cpp b/src/trans/target.cpp
+index 324601a5..e530c5e8 100644
+--- a/src/trans/target.cpp
++++ b/src/trans/target.cpp
+@@ -426,6 +426,8 @@ namespace
+     {
+         // Options for all the fully-GNU environments
+         #define BACKEND_C_OPTS_GNU  {"-ffunction-sections", "-pthread"}, {"-Wl,--start-group"}, {"-Wl,--end-group", "-Wl,--gc-sections", "-l", "atomic"}
++        // mingw-w64 (COFF): -ffunction-sections easily exceeds the 32767-section limit of plain COFF objects
++        #define BACKEND_C_OPTS_MINGW  {"-ffunction-sections", "-pthread", "-Wa,-mbig-obj"}, {"-Wl,--start-group"}, {"-Wl,--end-group", "-Wl,--gc-sections", "-l", "atomic"}
+         // If there's a '/' or a '\' in the filename, open it as a path, otherwise assume it's a triple.
+         if( target_name.find('/') != ::std::string::npos || target_name.find('\\') != ::std::string::npos )
+         {
+@@ -512,14 +514,14 @@ namespace
+         else if(target_name == "i586-pc-windows-gnu")
+         {
+             return TargetSpec {
+-                "windows", "windows", "gnu", {CodegenMode::Gnu11, true, "mingw32", BACKEND_C_OPTS_GNU},
++                "windows", "windows", "gnu", {CodegenMode::Gnu11, true, "mingw32", BACKEND_C_OPTS_MINGW},
+                 ARCH_X86
+             };
+         }
+         else if(target_name == "x86_64-pc-windows-gnu")
+         {
+             return TargetSpec {
+-                "windows", "windows", "gnu", {CodegenMode::Gnu11, false, "x86_64-w64-mingw32", BACKEND_C_OPTS_GNU},
++                "windows", "windows", "gnu", {CodegenMode::Gnu11, false, "x86_64-w64-mingw32", BACKEND_C_OPTS_MINGW},
+                 ARCH_X86_64
+                 };
+         }
+@@ -743,6 +745,11 @@ void Target_SetCfg(const ::std::string& target_name)
+     Cfg_SetValue("target_pointer_width", FMT(g_target.m_arch.m_pointer_bits));
+     Cfg_SetValue("target_endian", g_target.m_arch.m_big_endian ? "big" : "little");
+     Cfg_SetValue("target_arch", g_target.m_arch.m_name);
++    // NOTE: x86_64-pc-windows-gnu (GCC/mingw-w64, e.g. GNAT Pro) has an empty `target_abi` in rustc;
++    // `target_abi="llvm"` there means the LLVM-mingw toolchain (libunwind/compiler-rt instead of libgcc).
++    if( g_target.m_os_name == "windows" && g_target.m_env_name == "gnu" )
++        Cfg_SetValue("target_abi", "");
++    else
+     Cfg_SetValue("target_abi", g_target.m_os_name != "macos" ? "llvm" : ""); // This is a lie, but hopefully works?
+     // target_has_atomic_equal_alignment="N" means align_of::<AtomicN>() == align_of::<N>().
+     // Since libcore declares AtomicN with repr(align(sizeof(N))), only set it when the
+diff --git a/tools/common/path.cpp b/tools/common/path.cpp
+index f8def378..32eb6679 100644
+--- a/tools/common/path.cpp
++++ b/tools/common/path.cpp
+@@ -44,7 +44,7 @@ helpers::path helpers::path::to_absolute() const
+     if(!this->is_valid())
+         throw ::std::runtime_error("Calling to_absolute() on an invalid path");
+ 
+-    if(this->m_str[0] == SEP)
++    if(this->is_absolute())
+         return *this;
+ 
+     #if _WIN32
+diff --git a/tools/common/path.h b/tools/common/path.h
+index f0e02735..936961bc 100644
+--- a/tools/common/path.h
++++ b/tools/common/path.h
+@@ -38,7 +38,14 @@ public:
+         return m_str != "";
+     }
+     bool is_absolute() const {
++#ifdef _WIN32
++        // `X:\...` (drive letter) or `\...`/`\\server\...`
++        if( m_str.size() >= 2 && m_str[1] == ':' )
++            return true;
++        return m_str != "" && (m_str[0] == '/' || m_str[0] == '\\');
++#else
+         return m_str != "" && m_str[0] == '/';
++#endif
+     }
+ 
+     bool operator==(const path& p) const {
+diff --git a/tools/minicargo/build.cpp b/tools/minicargo/build.cpp
+index b0a57082..fe2248a8 100644
+--- a/tools/minicargo/build.cpp
++++ b/tools/minicargo/build.cpp
+@@ -699,7 +699,8 @@ namespace {
+                         {
+                             rv += m_c;
+                         }
+-                    } while( nextc() && m_c != ' ' && m_c != ':' && m_c != '\n' );
++                    // A `:` right after a single letter is a Windows drive (`D:\...`), not a separator
++                    } while( nextc() && m_c != ' ' && (m_c != ':' || (rv.size() == 1 && isalpha((unsigned char)rv[0]))) && m_c != '\n' );
+                     return rv;
+                 }
+             }   lexer(::std::move(ifp));
+diff --git a/tools/minicargo/manifest.cpp b/tools/minicargo/manifest.cpp
+index 8696ac56..a9b4836b 100644
+--- a/tools/minicargo/manifest.cpp
++++ b/tools/minicargo/manifest.cpp
+@@ -962,7 +962,17 @@ void PackageRef::fill_from_kv(
+             if( s_it == src_deps.end() ) {
+                 eh.error("Unable to find dependency `", depname, "` in workspace");
+             }
++            // Keys of the member's own entry may already have been parsed (TOML order is
++            // alphabetical: `features`/`optional` come before `workspace`). Cargo adds the
++            // member's `features` to the workspace's and takes `optional` from the member.
++            auto own_features = ::std::move(this->m_features);
++            bool own_optional = this->m_optional;
+             *this = *s_it;
++            for(auto& f : own_features) {
++                if( ::std::find(this->m_features.begin(), this->m_features.end(), f) == this->m_features.end() )
++                    this->m_features.push_back(::std::move(f));
++            }
++            this->m_optional = this->m_optional || own_optional;
+         }
+         return ;
+     }
+@@ -1357,6 +1367,12 @@ void PackageManifest::load_build_script(const ::std::string& path)
+                 else {
+                     name = value_str.substr(pos+1);
+                     auto ty_str = value_str.substr(0, pos);
++                    // Link modifiers (`static:-bundle`, `static:+whole-archive`, ...) - mrustc
++                    // always forwards libraries to the final link, so they are dropped.
++                    auto colon = ty_str.find(':');
++                    if( colon != ::std::string::npos ) {
++                        ty_str = ty_str.substr(0, colon);
++                    }
+                     if( ty_str == "static" ) {
+                         type = "static";
+                     }
+diff --git a/tools/minipatch/main.cpp b/tools/minipatch/main.cpp
+index 7be1335e..b556fce6 100644
+--- a/tools/minipatch/main.cpp
++++ b/tools/minipatch/main.cpp
+@@ -183,7 +183,7 @@ int main(int argc, char *argv[])
+             // Save the new contents
+             if( !opts.dry_run )
+             {
+-                std::ofstream   ofs(new_path);
++                std::ofstream   ofs(new_path, std::ios::binary);
+                 for(const auto& line : new_file2)
+                 {
+                     ofs << line << std::endl;
+@@ -275,7 +275,7 @@ struct Parser {
+ namespace {
+     std::vector<FilePatch> load_patch(const char* patchfile_path)
+     {
+-        std::ifstream   ifs(patchfile_path);
++        std::ifstream   ifs(patchfile_path, std::ios::binary);
+         if(!ifs.good()) {
+             throw ::std::runtime_error("Unable to open patch file");
+         }
+@@ -370,7 +370,7 @@ namespace {
+     }
+     std::vector<std::string> load_file(const char* path)
+     {
+-        std::ifstream   ifs(path);
++        std::ifstream   ifs(path, std::ios::binary);
+         if(!ifs.good()) {
+             throw ::std::runtime_error("Unable to open file file: " + std::string(path));
+         }

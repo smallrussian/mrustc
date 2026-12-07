@@ -1,0 +1,7 @@
+# x86_64-pc-windows-gnu (GNAT Pro 26.1). Based on mrustc stable-1.90.0-linux.
+# No `arch_enabled` => compiler_builtins' inline-asm paths are disabled (mrustc's
+# C backend). ___chkstk_ms etc. come from GNAT's libgcc instead.
+cargo::rerun-if-changed=build.rs
+cargo::rerun-if-changed=configure.rs
+#cargo:compiler-rt=
+cargo:rustc-cfg=feature="mem-unaligned"
