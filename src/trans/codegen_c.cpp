@@ -1538,7 +1538,17 @@ namespace {
             {
                 i ++;
                 auto& out_ss = (use_arg_file && i >= arg_file_start ? static_cast<::std::ostream&>(command_file_stream) : cmd_ss);
-                if(strcmp(arg, "&") == 0 && is_windows) {
+                if( use_arg_file && i >= arg_file_start && m_compiler == Compiler::Gcc ) {
+                    // GCC response files (libiberty `buildargv`) treat `\` as an escape character on every host,
+                    // so Windows paths must have their backslashes (and quotes/whitespace) escaped.
+                    for(const char* c = arg; *c; c ++) {
+                        if( *c == '\\' || *c == '"' || *c == '\'' || isspace(static_cast<unsigned char>(*c)) )
+                            out_ss << '\\';
+                        out_ss << *c;
+                    }
+                    out_ss << " ";
+                }
+                else if(strcmp(arg, "&") == 0 && is_windows) {
                     out_ss << "&";
                 }
                 else {
@@ -1682,6 +1692,11 @@ namespace {
             switch(m_compiler)
             {
             case Compiler::Gcc:
+                if( Target_GetCurSpec().m_os_name == "windows" ) {
+                    // PE/COFF (mingw): GNU ld never resolves a reference from another object to a weak definition; use COMDAT-any.
+                    m_of << "__attribute__((selectany)) tTYPEID __typeid_" << Trans_Mangle(ty) << " = {};\n";
+                }
+                else
                 m_of << "tTYPEID __typeid_" << Trans_Mangle(ty) << " __attribute__((weak));\n";
                 break;
             case Compiler::Msvc:
@@ -2582,7 +2597,14 @@ namespace {
                 switch(m_compiler)
                 {
                 case Compiler::Gcc:
-                    m_of << "__attribute__((weak)) ";
+                    if( Target_GetCurSpec().m_os_name == "windows" ) {
+                        // PE/COFF (mingw): GNU ld never resolves a reference from another object to a weak
+                        // definition; use COMDAT-any instead (like MSVC's `__declspec(selectany)`).
+                        m_of << "__attribute__((selectany)) ";
+                    }
+                    else {
+                        m_of << "__attribute__((weak)) ";
+                    }
                     break;
                 case Compiler::Msvc:
                     m_of << "__declspec(selectany) ";
@@ -3013,7 +3035,12 @@ namespace {
                 switch(m_compiler)
                 {
                 case Compiler::Gcc:
-                    m_of << "__attribute__((weak)) ";
+                    // PE/COFF (mingw): GNU ld never resolves a reference from another object to a weak
+                    // definition (and a weak reference resolves to NULL), so emit these as ordinary strong
+                    // symbols. Rust links each `rustc_std_internal_symbol` exactly once.
+                    if( Target_GetCurSpec().m_os_name != "windows" ) {
+                        m_of << "__attribute__((weak)) ";
+                    }
                     break;
                 case Compiler::Msvc:
                     // handled above

@@ -1103,19 +1103,6 @@ namespace static_borrow_constants {
         void visit_crate(::HIR::Crate& crate) override {
             ::HIR::Visitor::visit_crate(crate);
 
-            // Once the crate is complete, add the newly created statics to the module tree
-            for(auto& mod_list : m_new_statics)
-            {
-                auto& mod = *const_cast<HIR::Module*>(mod_list.first);
-                m_current_module = &mod;
-
-                HIR::SimplePath mod_path;
-                if( !mod_list.second.empty() )
-                {
-                    mod_path = mod_list.second[0].path;
-                    mod_path.pop_component();
-                }
-
                 struct Nvs: ::HIR::Evaluator::Newval {
 
                     ::HIR::SimplePath   m_current_module_path;
@@ -1148,51 +1135,90 @@ namespace static_borrow_constants {
                             }) );
                         return path;
                     }
-                } nvs { mod_path, mod, mod_list.second.size() };
+                } ;
+            struct PendingEval {
+                ::HIR::SimplePath   path;
+                std::shared_ptr<Nvs>    nvs;
+                HIR::Static*    stat = nullptr;
+                HIR::Constant*  cnst = nullptr;
+            };
+            std::vector<PendingEval>    pending;
 
+            // Once the crate is complete, add the newly created statics to the module tree
+            for(auto& mod_list : m_new_statics)
+            {
+                auto& mod = *const_cast<HIR::Module*>(mod_list.first);
+                m_current_module = &mod;
+
+                HIR::SimplePath mod_path;
+                if( !mod_list.second.empty() )
+                {
+                    mod_path = mod_list.second[0].path;
+                    mod_path.pop_component();
+                }
+
+
+                // Phase 1 (per module): insert every new item first, so that evaluation order (which follows
+                // `m_new_statics`' pointer-keyed map) cannot make one promoted static reference another that
+                // hasn't been added to the module tree yet ("Could not find value name ...::const#N").
+                auto nvs = std::make_shared<Nvs>(mod_path, mod, mod_list.second.size());
                 for(auto& new_static_pair : mod_list.second)
                 {
-                    Span    sp;
                     auto& new_static = new_static_pair.data;
-
-                    TRACE_FUNCTION_F("New static " << new_static_pair.path << new_static.m_params.fmt_args());
-
-                    if( !new_static.m_params.is_generic() )
-                    {
-                        new_static.m_value.m_state->stage = ::HIR::ExprState::Stage::Sbc;
-                        try {
-                            new_static.m_value_res = ::HIR::Evaluator(sp, m_crate, nvs).evaluate_constant( new_static_pair.path, new_static.m_value, new_static.m_type.clone());
-                            new_static.m_value_generated = true;
-                        }
-                        catch(const ::HIR::Defer&) {
-                            // A dependency is not fully resolved yet; leave the
-                            // extracted static value as not-generated and let the
-                            // subsequent passes pick it up rather than aborting.
-                            DEBUG("Deferred static borrow eval: " << new_static_pair.path);
-                        }
+                    bool is_generic = new_static.m_params.is_generic();
+                    PendingEval pe;
+                    pe.path = new_static_pair.path;
+                    pe.nvs = nvs;
+                    HIR::ValueItem new_ent;
+                    if( new_static_pair.is_const ) {
+                        auto c = box$(HIR::Constant { std::move(new_static.m_params), std::move(new_static.m_type), std::move(new_static.m_value) });
+                        c->m_value_state = is_generic ? HIR::Constant::ValueState::Generic : HIR::Constant::ValueState::Unknown;
+                        pe.cnst = &*c;
+                        new_ent = HIR::ValueItem(std::move(c));
                     }
-
-                    struct H {
-                        static HIR::Constant to_const(HIR::Static& s) {
-                            HIR::Constant rv { std::move(s.m_params), std::move(s.m_type), std::move(s.m_value) };
-                            if( s.m_value_generated ) {
-                                rv.m_value_state = HIR::Constant::ValueState::Known;
-                                rv.m_value_res = std::move(s.m_value_res);
-                            }
-                            else {
-                                rv.m_value_state = HIR::Constant::ValueState::Generic;
-                            }
-                            return rv;
-                        }
-                    };
-                    auto new_ent = new_static_pair.is_const
-                        ? HIR::ValueItem(box$(H::to_const(new_static)))
-                        : HIR::ValueItem(box$(new_static_pair.data))
-                        ;
+                    else {
+                        auto s = box$(std::move(new_static));
+                        pe.stat = &*s;
+                        new_ent = HIR::ValueItem(std::move(s));
+                    }
+                    if( !is_generic )
+                        pending.push_back(std::move(pe));
                     mod.m_value_items.insert(std::make_pair( mv$(new_static_pair.path.components().back()), HIR::VisEnt<HIR::ValueItem> {
                         HIR::Publicity::new_none(), // Should really be private, but we're well after checking
                         std::move(new_ent)
                         }) );
+                }
+            }
+
+            // Phase 2: evaluate the (non-generic) new items, now that all of them are visible.
+            for(auto& pe : pending)
+            {
+                Span    sp;
+                TRACE_FUNCTION_F("New static " << pe.path);
+                if( pe.cnst ) {
+                    if( pe.cnst->m_value_state != HIR::Constant::ValueState::Unknown )
+                        continue;   // Already evaluated on demand
+                    pe.cnst->m_value.m_state->stage = ::HIR::ExprState::Stage::Sbc;
+                    try {
+                        pe.cnst->m_value_res = ::HIR::Evaluator(sp, m_crate, *pe.nvs).evaluate_constant( pe.path, pe.cnst->m_value, pe.cnst->m_type.clone());
+                        pe.cnst->m_value_state = HIR::Constant::ValueState::Known;
+                    }
+                    catch(const ::HIR::Defer&) {
+                        DEBUG("Deferred static borrow eval: " << pe.path);
+                        pe.cnst->m_value_state = HIR::Constant::ValueState::Generic;
+                    }
+                }
+                else {
+                    pe.stat->m_value.m_state->stage = ::HIR::ExprState::Stage::Sbc;
+                    try {
+                        pe.stat->m_value_res = ::HIR::Evaluator(sp, m_crate, *pe.nvs).evaluate_constant( pe.path, pe.stat->m_value, pe.stat->m_type.clone());
+                        pe.stat->m_value_generated = true;
+                    }
+                    catch(const ::HIR::Defer&) {
+                        // A dependency is not fully resolved yet; leave the extracted static value as
+                        // not-generated and let the subsequent passes pick it up rather than aborting.
+                        DEBUG("Deferred static borrow eval: " << pe.path);
+                    }
                 }
             }
         }

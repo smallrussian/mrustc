@@ -424,10 +424,24 @@ namespace {
         if(lit.get_reloc())
         {
             // Share logic with `Borrow` below, but wrap returned value in a cast op
-            auto ty_borrow = ::HIR::TypeRef::new_borrow(te.type, te.inner.clone());
+            // - Always go via a shared borrow: an `ItemAddr` is typed as `&T` (even for `*mut T` pointing into an
+            //   immutable static, e.g. `slice.as_ptr().cast_mut()` in a const - 1.90 std windows `unicode_str!`),
+            //   then `&T` -> `*const T` (-> `*mut T`).
+            // NOTE: Read everything needed from `te`/`ty` before calling `in_temporary` - creating a temporary can
+            // reallocate the function's locals, which may own the type that `ty` refers to.
+            const bool is_shared = (te.type == ::HIR::BorrowType::Shared);
+            auto ty_borrow = ::HIR::TypeRef::new_borrow(::HIR::BorrowType::Shared, te.inner.clone());
+            auto ty_cptr = ::HIR::TypeRef::new_pointer(::HIR::BorrowType::Shared, te.inner.clone());
+            auto ty_out = ty.clone();
             auto rval = MIR_Cleanup_LiteralToRValue(state, mutator, lit, ty_borrow.clone(), params, mv$(path));
             auto lval = mutator.in_temporary( mv$(ty_borrow), mv$(rval) );
-            return ::MIR::RValue::make_Cast({ mv$(lval), mv$(ty) });
+            if( is_shared ) {
+                return ::MIR::RValue::make_Cast({ mv$(lval), mv$(ty_out) });
+            }
+            // (separate statements: argument evaluation order is unspecified, so don't clone and move in one call)
+            auto cast_rval = ::MIR::RValue::make_Cast({ mv$(lval), ty_cptr.clone() });
+            auto cptr = mutator.in_temporary( mv$(ty_cptr), mv$(cast_rval) );
+            return ::MIR::RValue::make_Cast({ mv$(cptr), mv$(ty_out) });
         }
         else
         {

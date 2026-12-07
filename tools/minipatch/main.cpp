@@ -183,7 +183,7 @@ int main(int argc, char *argv[])
             // Save the new contents
             if( !opts.dry_run )
             {
-                std::ofstream   ofs(new_path);
+                std::ofstream   ofs(new_path, std::ios::binary);
                 for(const auto& line : new_file2)
                 {
                     ofs << line << std::endl;
@@ -275,7 +275,7 @@ struct Parser {
 namespace {
     std::vector<FilePatch> load_patch(const char* patchfile_path)
     {
-        std::ifstream   ifs(patchfile_path);
+        std::ifstream   ifs(patchfile_path, std::ios::binary);
         if(!ifs.good()) {
             throw ::std::runtime_error("Unable to open patch file");
         }
@@ -370,7 +370,7 @@ namespace {
     }
     std::vector<std::string> load_file(const char* path)
     {
-        std::ifstream   ifs(path);
+        std::ifstream   ifs(path, std::ios::binary);
         if(!ifs.good()) {
             throw ::std::runtime_error("Unable to open file file: " + std::string(path));
         }

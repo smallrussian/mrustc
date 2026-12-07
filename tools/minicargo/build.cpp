@@ -699,7 +699,8 @@ namespace {
                         {
                             rv += m_c;
                         }
-                    } while( nextc() && m_c != ' ' && m_c != ':' && m_c != '\n' );
+                    // A `:` right after a single letter is a Windows drive (`D:\...`), not a separator
+                    } while( nextc() && m_c != ' ' && (m_c != ':' || (rv.size() == 1 && isalpha((unsigned char)rv[0]))) && m_c != '\n' );
                     return rv;
                 }
             }   lexer(::std::move(ifp));

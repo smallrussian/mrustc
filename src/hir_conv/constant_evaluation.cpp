@@ -2943,6 +2943,34 @@ namespace HIR {
                     MIR_ASSERT(state, !ty.data().is_Borrow(), "`assert_zero_valid`: Borrow cannot be zero");
                     // TODO: Other cases?
                 }
+                // `size_of_val`/`align_of_val` (needed by e.g. 1.90 std's windows `UnicodeStrRef::new`, a const fn)
+                // Handles sized types, `[T]` (length from the fat pointer metadata) and `str`.
+                else if( te->name == "size_of_val" || te->name == "align_of_val" || te->name == "min_align_of_val" ) {
+                    auto ty = local_state.monomorph_expand(te->params.m_types.at(0));
+                    bool want_size = (te->name == "size_of_val");
+                    const unsigned ptr_bytes = Target_GetPointerBits() / 8;
+                    auto read_meta = [&]()->uint64_t {
+                        MIR_ASSERT(state, e.args.at(0).is_LValue(), "`" << te->name << "` on unsized type requires an lvalue argument, got " << e.args.at(0));
+                        return local_state.get_lval(e.args.at(0).as_LValue()).slice(ptr_bytes).read_usize(state);
+                        };
+                    size_t  rv;
+                    if( const auto* se = ty.data().opt_Slice() ) {
+                        size_t elem_size, elem_align;
+                        if( !Target_GetSizeOf(state.sp, resolve, se->inner, elem_size) || !Target_GetAlignOf(state.sp, resolve, se->inner, elem_align) )
+                            throw Defer();
+                        rv = want_size ? static_cast<size_t>(read_meta() * elem_size) : elem_align;
+                    }
+                    else if( ty.data().is_Primitive() && ty.data().as_Primitive() == ::HIR::CoreType::Str ) {
+                        rv = want_size ? static_cast<size_t>(read_meta()) : 1;
+                    }
+                    else if( want_size ? Target_GetSizeOf(state.sp, resolve, ty, rv) : Target_GetAlignOf(state.sp, resolve, ty, rv) ) {
+                        // Sized type
+                    }
+                    else {
+                        MIR_TODO(state, "Call intrinsic \"" << te->name << "\" on " << ty << " - " << terminator);
+                    }
+                    dst.write_uint(state, Target_GetPointerBits(), U128(rv));
+                }
                 else if( te->name == "is_val_statically_known" ) {
                     dst.write_uint(state, 8, e.args.at(0).is_Constant() || e.args.at(0).is_Borrow());
                 }

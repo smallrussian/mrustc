@@ -426,6 +426,8 @@ namespace
     {
         // Options for all the fully-GNU environments
         #define BACKEND_C_OPTS_GNU  {"-ffunction-sections", "-pthread"}, {"-Wl,--start-group"}, {"-Wl,--end-group", "-Wl,--gc-sections", "-l", "atomic"}
+        // mingw-w64 (COFF): -ffunction-sections easily exceeds the 32767-section limit of plain COFF objects
+        #define BACKEND_C_OPTS_MINGW  {"-ffunction-sections", "-pthread", "-Wa,-mbig-obj"}, {"-Wl,--start-group"}, {"-Wl,--end-group", "-Wl,--gc-sections", "-l", "atomic"}
         // If there's a '/' or a '\' in the filename, open it as a path, otherwise assume it's a triple.
         if( target_name.find('/') != ::std::string::npos || target_name.find('\\') != ::std::string::npos )
         {
@@ -512,14 +514,14 @@ namespace
         else if(target_name == "i586-pc-windows-gnu")
         {
             return TargetSpec {
-                "windows", "windows", "gnu", {CodegenMode::Gnu11, true, "mingw32", BACKEND_C_OPTS_GNU},
+                "windows", "windows", "gnu", {CodegenMode::Gnu11, true, "mingw32", BACKEND_C_OPTS_MINGW},
                 ARCH_X86
             };
         }
         else if(target_name == "x86_64-pc-windows-gnu")
         {
             return TargetSpec {
-                "windows", "windows", "gnu", {CodegenMode::Gnu11, false, "x86_64-w64-mingw32", BACKEND_C_OPTS_GNU},
+                "windows", "windows", "gnu", {CodegenMode::Gnu11, false, "x86_64-w64-mingw32", BACKEND_C_OPTS_MINGW},
                 ARCH_X86_64
                 };
         }
@@ -743,6 +745,11 @@ void Target_SetCfg(const ::std::string& target_name)
     Cfg_SetValue("target_pointer_width", FMT(g_target.m_arch.m_pointer_bits));
     Cfg_SetValue("target_endian", g_target.m_arch.m_big_endian ? "big" : "little");
     Cfg_SetValue("target_arch", g_target.m_arch.m_name);
+    // NOTE: x86_64-pc-windows-gnu (GCC/mingw-w64, e.g. GNAT Pro) has an empty `target_abi` in rustc;
+    // `target_abi="llvm"` there means the LLVM-mingw toolchain (libunwind/compiler-rt instead of libgcc).
+    if( g_target.m_os_name == "windows" && g_target.m_env_name == "gnu" )
+        Cfg_SetValue("target_abi", "");
+    else
     Cfg_SetValue("target_abi", g_target.m_os_name != "macos" ? "llvm" : ""); // This is a lie, but hopefully works?
     // target_has_atomic_equal_alignment="N" means align_of::<AtomicN>() == align_of::<N>().
     // Since libcore declares AtomicN with repr(align(sizeof(N))), only set it when the

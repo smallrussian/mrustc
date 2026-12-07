@@ -2368,7 +2368,27 @@ namespace {
 
         ::helpers::path sub_path;
         bool    sub_file_controls_dir = true;
-        if( mod_fileinfo.path == "-" ) {
+        // `mod foo;` inside a file pulled in with `include!` (i.e. the token's file is not this module's
+        // file): rustc resolves it relative to the *included* file's directory, which owns it.
+        // REF: `rustc-1.90.0-src/vendor/windows-sys-0.52.0/src/lib.rs` - `include!("Windows/mod.rs")`
+        bool    in_included_file = false;
+        if( path_attr.size() == 0 && !mod_fileinfo.in_mod_block && mod_fileinfo.path != "-" && mod_fileinfo.path.size() > 0 )
+        {
+            auto norm = [](std::string s) { for(auto& c : s) if(c == '\\') c = '/'; return s; };
+            auto tok_file = norm(lex.point_span().get_top_file_span().filename.c_str());
+            if( tok_file != "" && tok_file != norm(mod_fileinfo.path) && tok_file.back() != '/' ) {
+                std::ifstream   test(tok_file);
+                if( test.is_open() ) {
+                    DEBUG("Mod '" << name << "' declared in included file " << tok_file);
+                    in_included_file = true;
+                    sub_path = dirname(tok_file) / name.c_str();
+                }
+            }
+        }
+        if( in_included_file ) {
+            // Handled above
+        }
+        else if( mod_fileinfo.path == "-" ) {
             if( path_attr.size() ) {
                 ERROR(lex.point_span(), E0000, "Cannot load module from file when reading stdin");
             }
@@ -2426,7 +2446,7 @@ namespace {
                 item_data = ::AST::Item( );
                 break ;
             }
-            else if( path_attr.size() == 0 && ! mod_fileinfo.controls_dir )
+            else if( path_attr.size() == 0 && ! mod_fileinfo.controls_dir && !in_included_file )
             {
                 ASSERT_BUG(lex.point_span(), mod_path.nodes.size() >= 1, "Crate root should control its directory?");
                 // Look for `curdir/curmod/submod.rs` or `curdir/curmod/submod/mod.rs`

@@ -320,7 +320,8 @@ namespace {
                     case ::HIR::InferClass::Float:
                         ERROR(sp, E0000, "Invalid cast to pointer from floating point literal");
                     case ::HIR::InferClass::Integer:
-                        this->context.equate_types(sp, src_ty, ::HIR::TypeRef(::HIR::CoreType::Usize));
+                        // Leave the literal to integer defaulting (`i32`), as rustc does: forcing `usize`
+                        // rejects `-1 as *mut T` (REF: `rustc-1.90.0-src/vendor/windows-0.61.3`, `HANDLE::is_invalid`)
                         this->m_completed = true;
                         break;
                     case ::HIR::InferClass::None:

@@ -44,7 +44,7 @@ helpers::path helpers::path::to_absolute() const
     if(!this->is_valid())
         throw ::std::runtime_error("Calling to_absolute() on an invalid path");
 
-    if(this->m_str[0] == SEP)
+    if(this->is_absolute())
         return *this;
 
     #if _WIN32

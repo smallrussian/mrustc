@@ -962,7 +962,17 @@ void PackageRef::fill_from_kv(
             if( s_it == src_deps.end() ) {
                 eh.error("Unable to find dependency `", depname, "` in workspace");
             }
+            // Keys of the member's own entry may already have been parsed (TOML order is
+            // alphabetical: `features`/`optional` come before `workspace`). Cargo adds the
+            // member's `features` to the workspace's and takes `optional` from the member.
+            auto own_features = ::std::move(this->m_features);
+            bool own_optional = this->m_optional;
             *this = *s_it;
+            for(auto& f : own_features) {
+                if( ::std::find(this->m_features.begin(), this->m_features.end(), f) == this->m_features.end() )
+                    this->m_features.push_back(::std::move(f));
+            }
+            this->m_optional = this->m_optional || own_optional;
         }
         return ;
     }
@@ -1357,6 +1367,12 @@ void PackageManifest::load_build_script(const ::std::string& path)
                 else {
                     name = value_str.substr(pos+1);
                     auto ty_str = value_str.substr(0, pos);
+                    // Link modifiers (`static:-bundle`, `static:+whole-archive`, ...) - mrustc
+                    // always forwards libraries to the final link, so they are dropped.
+                    auto colon = ty_str.find(':');
+                    if( colon != ::std::string::npos ) {
+                        ty_str = ty_str.substr(0, colon);
+                    }
                     if( ty_str == "static" ) {
                         type = "static";
                     }

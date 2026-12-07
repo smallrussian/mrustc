@@ -186,8 +186,9 @@ namespace {
                     i += 1;
                 } while( i < base_nodes.size() && base_nodes[base_nodes.size() - i].name().c_str()[0] == '#' );
 
-                // If not found, and 2018 - look for a crate
-                if( crate.m_edition >= AST::Edition::Rust2018 )
+                // If not found - look for a crate in the extern prelude.
+                // (Applies to 2015 too for non-`use` paths, e.g. `windows_targets::link!` in libloading;
+                //  2015 `use` paths are absolute so never reach here)
                 {
                     DEBUG("Trying implicit externs for " << name);
                     DEBUG(FmtLambda([&](std::ostream& os) { for(const auto& v : AST::g_implicit_crates) os << " " << v.first;}));

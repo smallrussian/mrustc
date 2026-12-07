@@ -38,7 +38,14 @@ public:
         return m_str != "";
     }
     bool is_absolute() const {
+#ifdef _WIN32
+        // `X:\...` (drive letter) or `\...`/`\\server\...`
+        if( m_str.size() >= 2 && m_str[1] == ':' )
+            return true;
+        return m_str != "" && (m_str[0] == '/' || m_str[0] == '\\');
+#else
         return m_str != "" && m_str[0] == '/';
+#endif
     }
 
     bool operator==(const path& p) const {
